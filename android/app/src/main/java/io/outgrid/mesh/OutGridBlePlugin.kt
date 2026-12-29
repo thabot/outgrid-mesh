@@ -183,21 +183,20 @@ class OutGridBlePlugin(private val context: Context) {
 
         val scanSettings = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bluetoothAdapter?.isLeCodedPhySupported == true) {
             ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
                 .setLegacy(false)
                 .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
                 .build()
         } else {
             ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
                 .build()
         }
 
-        // Hardware ScanFilter targeting Service UUID & Manufacturer Data with open fallback
+        // Hardware ScanFilter targeting Service UUID & Manufacturer Data (no open fallback)
         val filters = listOf(
             ScanFilter.Builder().setServiceUuid(TOG_PARCEL_UUID).build(),
-            ScanFilter.Builder().setManufacturerData(TOG_MANUFACTURER_ID, byteArrayOf()).build(),
-            ScanFilter.Builder().build()
+            ScanFilter.Builder().setManufacturerData(TOG_MANUFACTURER_ID, byteArrayOf()).build()
         )
 
         return try {

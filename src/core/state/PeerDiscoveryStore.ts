@@ -5,12 +5,12 @@
  * License: AGPL-3.0 + Commercial Rights Reserved to Thabot
  */
 
-import { writable, derived } from 'svelte/store';
+import { writable, derived, get } from 'svelte/store';
 import { NativeBridgeDispatcher } from '../native/NativeBridgeDispatcher';
-import { TOGPacketType, type IPresenceChirp } from '../protocol/TOGPacket';
+import { TOGPacketType, H3Direction, type IPresenceChirp, type IPresenceNeighbor } from '../protocol/TOGPacket';
 import { PacketSerializer } from '../protocol/PacketSerializer';
 import { H3GridEngine } from '../spatial/H3GridEngine';
-import { PowerProfile, effectivePowerProfileStore } from './PowerProfileStore';
+import { PowerProfile, effectivePowerProfileStore, batteryLevelStore } from './PowerProfileStore';
 
 export interface IDiscoveredPeer {
   shortNodeId: string;       // e.g. "#4C55"
@@ -27,6 +27,7 @@ export interface IDiscoveredPeer {
   isSos?: boolean | undefined;
   isInternet?: boolean | undefined;      // Connected to Internet Gateway
   hasRealSignal?: boolean | undefined;   // Genuine physical radio discovery
+  isIndirect?: boolean | undefined;      // Discovered via Neighbor Gossip (2+ hops)
 }
 
 export interface IPeerCounts {
@@ -87,6 +88,38 @@ export class PeerDiscoveryStoreManager {
   private storageKey = 'outgrid_persisted_peers_v1';
   private isStationary: boolean = false;
   private lastKnownLocation: { lat: number; lng: number; timestamp: number } | null = null;
+  private gossipOffset: number = 0;
+
+  public selectGossipNeighbors(maxCount = 5): IPresenceNeighbor[] {
+    const map = get(this.peersStore);
+    const eligible = Array.from(map.values()).filter((p) => p.hasRealSignal || p.isSos);
+    if (eligible.length === 0) return [];
+
+    // Prioritize SOS peers first, then round-robin through the rest
+    eligible.sort((a, b) => {
+      if (Boolean(a.isSos) !== Boolean(b.isSos)) return a.isSos ? -1 : 1;
+      return b.lastSeen - a.lastSeen;
+    });
+
+    const selected: IDiscoveredPeer[] = [];
+    const total = eligible.length;
+    const start = this.gossipOffset % total;
+    for (let i = 0; i < Math.min(maxCount, total); i++) {
+      selected.push(eligible[(start + i) % total]);
+    }
+    this.gossipOffset = (start + selected.length) % total;
+
+    return selected.map((p) => {
+      const hex = p.shortNodeId.replace(/[^0-9A-Fa-f]/g, '').slice(0, 4);
+      const idNum = parseInt(hex, 16) || 0;
+      return {
+        shortNodeId: idNum & 0xffff,
+        direction: H3Direction.SAME_CELL,
+        batteryLevel: Math.min(5, Math.max(1, p.batteryBars || 3)),
+        rssiTier: Math.min(3, Math.max(0, p.rssiTier || 1))
+      };
+    });
+  }
 
   constructor() {
     this.initPacketListener();
@@ -334,15 +367,39 @@ export class PeerDiscoveryStoreManager {
 
     let hasCoords = false;
     if (chirp.ourH3Index && chirp.ourH3Index !== 0) {
-      try {
-        const coords = H3GridEngine.h3ToCoord(BigInt(chirp.ourH3Index));
-        if (coords && typeof coords.lat === 'number' && typeof coords.lng === 'number' && !isNaN(coords.lat)) {
-          lat = coords.lat;
-          lng = coords.lng;
-          hasCoords = true;
+      const lower32 = BigInt(chirp.ourH3Index >>> 0);
+      const isTruncated32Bit = chirp.ourH3Index <= 0xffffffff;
+
+      // 1. Direct decode only if full 64-bit H3 index (> 32 bits)
+      if (!isTruncated32Bit) {
+        try {
+          const coords = H3GridEngine.h3ToCoord(BigInt(chirp.ourH3Index));
+          if (coords && typeof coords.lat === 'number' && typeof coords.lng === 'number' && !isNaN(coords.lat)) {
+            lat = coords.lat;
+            lng = coords.lng;
+            hasCoords = true;
+          }
+        } catch {}
+      }
+
+      // 2. Reconstruct 64-bit H3 Res 9 index from receiver's upper 32 bits + transmitted lower 32 bits
+      if (!hasCoords && userPos) {
+        try {
+          const myH3 = H3GridEngine.coordToH3(userPos.lat, userPos.lng, 9);
+          const reconstructed = (myH3 & 0xffffffff00000000n) | lower32;
+          const coords = H3GridEngine.h3ToCoord(reconstructed);
+          if (coords && typeof coords.lat === 'number' && typeof coords.lng === 'number' && !isNaN(coords.lat)) {
+            const dLatKm = Math.abs(coords.lat - userPos.lat) * 111.32;
+            const dLngKm = Math.abs(coords.lng - userPos.lng) * 111.32 * Math.cos((userPos.lat * Math.PI) / 180);
+            if (dLatKm <= 50 && dLngKm <= 50) {
+              lat = coords.lat;
+              lng = coords.lng;
+              hasCoords = true;
+            }
+          }
+        } catch {
+          // Fallback to relative userPos
         }
-      } catch {
-        // Fallback to relative userPos
       }
     }
 
@@ -373,6 +430,41 @@ export class PeerDiscoveryStoreManager {
 
     this.peersStore.update((map) => {
       map.set(shortNodeId, peer);
+
+      // Neighbor Gossip ingestion: surface 2+ hop indirect peers without overwriting fresh 1-hop peers
+      if (chirp.neighbors && chirp.neighbors.length > 0) {
+        const now = Date.now();
+        for (const n of chirp.neighbors) {
+          if (!n || !n.shortNodeId) continue;
+          const nHex = `#${(n.shortNodeId & 0xffff).toString(16).toUpperCase().padStart(4, '0')}`;
+          if (nHex === shortNodeId) continue;
+
+          const existing = map.get(nHex);
+          if (existing && existing.hasRealSignal && (now - existing.lastSeen) < 120000) {
+            continue; // Preserve fresh direct 1-hop reading
+          }
+
+          const angleDeg = (n.direction || 0) * 60;
+          const angleRad = (angleDeg * Math.PI) / 180;
+          const estOffsetM = 120;
+          const iLat = lat + (estOffsetM * Math.cos(angleRad)) / 111320;
+          const iLng = lng + (estOffsetM * Math.sin(angleRad)) / (111320 * Math.cos((lat * Math.PI) / 180));
+
+          map.set(nHex, {
+            shortNodeId: nHex,
+            lat: iLat,
+            lng: iLng,
+            batteryBars: Math.min(5, Math.max(1, n.batteryLevel || 3)),
+            rssiTier: Math.min(3, Math.max(0, n.rssiTier || 0)),
+            distanceMeters: distanceMeters + estOffsetM,
+            lastSeen: now,
+            isRelay: false,
+            isIndirect: true,
+            hasRealSignal: false
+          });
+        }
+      }
+
       return map;
     });
 
@@ -452,15 +544,20 @@ export class PeerDiscoveryStoreManager {
             } catch {}
           }
 
+          const bat = get(batteryLevelStore);
+          const batTier = Math.min(5, Math.max(1, Math.ceil((bat?.pct ?? 80) / 20)));
+          const isOnline = this.dispatcher.isInternetConnected() === true;
+          const radioCapabilities = 0x0a | (isOnline ? 0x80 : 0x00);
+
           const chirpPayload: Omit<IPresenceChirp, 'packetType' | 'crc16'> = {
             hopCount: 1,
             ourShortNodeId: myShortNodeId,
-            batteryLevel: 5,
-            isCharging: false,
+            batteryLevel: batTier,
+            isCharging: Boolean(bat?.isCharging),
             statusFlags: 0,
             ourH3Index: h3Index,
-            radioCapabilities: 0x0A,
-            neighbors: []
+            radioCapabilities,
+            neighbors: this.selectGossipNeighbors(5)
           };
 
           const rawChirp = PacketSerializer.serializePresenceChirp(chirpPayload);

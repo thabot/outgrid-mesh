@@ -320,5 +320,27 @@ export class NativeBridgeDispatcher {
     }
     return false;
   }
+
+  public setBackgroundServiceEnabled(enabled: boolean): boolean {
+    try {
+      if (typeof this.bridgeImpl?.setBackgroundServiceEnabled === 'function') {
+        return Boolean(this.bridgeImpl.setBackgroundServiceEnabled(enabled));
+      }
+    } catch (err) {
+      console.warn('NativeBridge setBackgroundServiceEnabled error:', err);
+    }
+    return false;
+  }
+
+  public isBackgroundServiceEnabled(): boolean {
+    try {
+      if (typeof this.bridgeImpl?.isBackgroundServiceEnabled === 'function') {
+        return Boolean(this.bridgeImpl.isBackgroundServiceEnabled());
+      }
+    } catch (err) {
+      console.warn('NativeBridge isBackgroundServiceEnabled error:', err);
+    }
+    return true;
+  }
 }
 

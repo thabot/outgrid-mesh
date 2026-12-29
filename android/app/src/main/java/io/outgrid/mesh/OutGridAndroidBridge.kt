@@ -113,39 +113,36 @@ class OutGridAndroidBridge(
         return true
     }
 
-    private var toneGenerator: android.media.ToneGenerator? = null
+    private val isAlarmRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private var alarmThread: Thread? = null
-    private var isAlarmRunning = false
 
     @JavascriptInterface
     fun playAudibleAlarm(): Boolean {
-        if (isAlarmRunning) return true
-        isAlarmRunning = true
+        if (!isAlarmRunning.compareAndSet(false, true)) return true
         alarmThread = Thread {
+            var tg: android.media.ToneGenerator? = null
             try {
-                val tg = android.media.ToneGenerator(
+                tg = android.media.ToneGenerator(
                     android.media.AudioManager.STREAM_ALARM,
                     100
                 )
-                toneGenerator = tg
-                while (isAlarmRunning) {
+                while (isAlarmRunning.get()) {
                     tg.startTone(android.media.ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 350)
                     Thread.sleep(400)
                 }
-                tg.release()
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                isAlarmRunning.set(false)
+                try { tg?.stopTone() } catch (_: Exception) {}
+                try { tg?.release() } catch (_: Exception) {}
+            }
         }.apply { start() }
         return true
     }
 
     @JavascriptInterface
     fun stopAudibleAlarm(): Boolean {
-        isAlarmRunning = false
-        try {
-            toneGenerator?.stopTone()
-            toneGenerator?.release()
-        } catch (_: Exception) {}
-        toneGenerator = null
+        isAlarmRunning.set(false)
         alarmThread?.interrupt()
         alarmThread = null
         return true
@@ -158,11 +155,15 @@ class OutGridAndroidBridge(
         val status = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS) ?: BatteryManager.BATTERY_STATUS_UNKNOWN
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
 
+        val batteryIntent = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val tempTenths = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        val voltageMv = batteryIntent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
+
         val json = JSONObject().apply {
             put("level", level)
             put("isCharging", isCharging)
-            put("temperature", 32.5)
-            put("voltage", 3950)
+            put("temperature", if (tempTenths > 0) tempTenths / 10.0 else 0.0)
+            put("voltage", voltageMv)
         }
         return json.toString()
     }
@@ -228,12 +229,12 @@ class OutGridAndroidBridge(
 
     @JavascriptInterface
     fun startApkHotspot(): String {
-        val resultUrl = "http://192.168.49.1:8080/app.apk"
         hotspotService.startSideloadHotspot(
             onSuccess = { _ -> },
             onError = { _ -> }
         )
-        return resultUrl
+        val ip = hotspotService.resolveLocalHotspotIp()
+        return "http://$ip:8080/app.apk"
     }
 
     @JavascriptInterface
@@ -472,6 +473,41 @@ class OutGridAndroidBridge(
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /**
+     * Enables or disables the 24/7 OutGrid background radio foreground service
+     */
+    @JavascriptInterface
+    fun setBackgroundServiceEnabled(enabled: Boolean): Boolean {
+        return try {
+            OutGridMeshService.setBackgroundServiceEnabled(context, enabled)
+            val serviceIntent = Intent(context, OutGridMeshService::class.java)
+            if (enabled) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(serviceIntent)
+                } else {
+                    context.startService(serviceIntent)
+                }
+            } else {
+                context.stopService(serviceIntent)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Returns whether the 24/7 background radio foreground service is enabled
+     */
+    @JavascriptInterface
+    fun isBackgroundServiceEnabled(): Boolean {
+        return try {
+            OutGridMeshService.isBackgroundServiceEnabled(context)
+        } catch (_: Exception) {
+            true
         }
     }
 

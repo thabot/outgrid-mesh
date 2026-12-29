@@ -166,7 +166,9 @@ describe('Audit Remediation Features & Verification Suite', () => {
 
       const content = fs.readFileSync(servicePath, 'utf-8');
       expect(content.includes('File(context.cacheDir, "OutGrid-Rescue.apk")')).toBe(true);
-      expect(content.includes('java.net.ServerSocket(8080)')).toBe(true);
+      expect(content.includes('java.net.ServerSocket()')).toBe(true);
+      expect(content.includes('reuseAddress = true')).toBe(true);
+      expect(content.includes('InetSocketAddress(8080)')).toBe(true);
       expect(content.includes('application/vnd.android.package-archive')).toBe(true);
     });
 

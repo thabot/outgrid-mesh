@@ -8,6 +8,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 
 /**
@@ -23,11 +24,45 @@ object BleRadioNativeDriver {
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var scanner: BluetoothLeScanner? = null
     private var isScanning = false
+    private var appContext: Context? = null
+    private var isBtStateReceiverRegistered = false
+
+    private val bluetoothStateReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                    isScanning = false
+                    scanner = null
+                    watchdogHandler.removeCallbacks(watchdogRunnable)
+                    android.util.Log.i("OutGridBLE", "Bluetooth turned off. Clearing stale scanner state.")
+                }
+                BluetoothAdapter.STATE_ON -> {
+                    scanner = bluetoothAdapter?.bluetoothLeScanner
+                    android.util.Log.i("OutGridBLE", "Bluetooth turned on. Restarting scanner...")
+                    if (!isScanning && appContext != null && OutGridMeshService.isBackgroundServiceEnabled(appContext!!)) {
+                        startScanning()
+                    }
+                }
+            }
+        }
+    }
 
     fun initialize(context: Context) {
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val ctx = context.applicationContext
+        appContext = ctx
+        val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         bluetoothAdapter = manager?.adapter
         scanner = bluetoothAdapter?.bluetoothLeScanner
+        if (!isBtStateReceiverRegistered) {
+            try {
+                ctx.registerReceiver(
+                    bluetoothStateReceiver,
+                    android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+                )
+                isBtStateReceiverRegistered = true
+            } catch (_: Exception) {}
+        }
     }
 
     fun isLeCodedPhySupported(): Boolean {
@@ -108,6 +143,9 @@ object BleRadioNativeDriver {
     fun getPowerProfile(): String = currentPowerProfile
 
     fun boostScanPerformance(durationMs: Long = 60000L) {
+        if (currentPowerProfile == "SURVIVAL" || currentPowerProfile == "DEEP_HIBERNATION") {
+            return
+        }
         val now = System.currentTimeMillis()
         boostEndTime = Math.max(boostEndTime, now + durationMs)
         if (!isPerformanceBoosted) {
@@ -133,11 +171,14 @@ object BleRadioNativeDriver {
         if (lowLatency) {
             return ScanSettings.SCAN_MODE_LOW_LATENCY
         }
+        if (currentPowerProfile == "SURVIVAL" || currentPowerProfile == "DEEP_HIBERNATION") {
+            return ScanSettings.SCAN_MODE_LOW_POWER
+        }
         if (isPerformanceBoosted && System.currentTimeMillis() < boostEndTime) {
             return ScanSettings.SCAN_MODE_BALANCED
         }
         return when (currentPowerProfile) {
-            "ECO", "SURVIVAL", "DEEP_HIBERNATION" -> ScanSettings.SCAN_MODE_LOW_POWER
+            "ECO" -> ScanSettings.SCAN_MODE_LOW_POWER
             else -> ScanSettings.SCAN_MODE_BALANCED
         }
     }
@@ -147,10 +188,17 @@ object BleRadioNativeDriver {
 
         val scanMode = resolveScanMode(lowLatency)
 
-        val scanSettings = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val scanSettings = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bluetoothAdapter?.isLeExtendedAdvertisingSupported == true) {
+            // Dual-mode: setLegacy(false) receives BOTH Legacy 1M and Extended/Coded PHY (>27B) frames
             ScanSettings.Builder()
                 .setScanMode(scanMode)
-                .setLegacy(true) // Crucial: guarantee 100% reception of legacy advertising frames across all Android chipsets
+                .setLegacy(false)
+                .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                .build()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ScanSettings.Builder()
+                .setScanMode(scanMode)
+                .setLegacy(true)
                 .build()
         } else {
             ScanSettings.Builder()
@@ -158,11 +206,10 @@ object BleRadioNativeDriver {
                 .build()
         }
 
-        // Hardware ScanFilter targeting TOG Service UUID & Manufacturer Data with open fallback
+        // Hardware ScanFilter targeting TOG Service UUID & Manufacturer Company ID (no open fallback)
         val filters = listOf(
             ScanFilter.Builder().setServiceUuid(TOG_PARCEL_UUID).build(),
-            ScanFilter.Builder().setManufacturerData(TOG_MANUFACTURER_ID, byteArrayOf(0x54, 0x4F)).build(),
-            ScanFilter.Builder().build()
+            ScanFilter.Builder().setManufacturerData(TOG_MANUFACTURER_ID, byteArrayOf()).build()
         )
 
         try {
@@ -194,7 +241,9 @@ object BleRadioNativeDriver {
             // 1. Check Service Data for TOG_PARCEL_UUID (Standard Android BLE transport)
             val serviceData = record.getServiceData(TOG_PARCEL_UUID)
             if (serviceData != null && serviceData.isNotEmpty()) {
-                boostScanPerformance(45000L)
+                if (currentPowerProfile == "NORMAL") {
+                    boostScanPerformance(45000L)
+                }
                 packetListeners.forEach { it.invoke(serviceData, rssi) }
                 return
             }

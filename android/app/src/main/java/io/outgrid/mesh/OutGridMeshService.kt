@@ -28,7 +28,14 @@ class OutGridMeshService : Service() {
     private val notificationId = 1199
     private var alarmManager: AlarmManager? = null
     private var periodicWakeIntent: PendingIntent? = null
-    private val SCAN_DUTY_INTERVAL_MS = 60000L // 60s periodic scan cycle
+    private var isForegroundStarted = false
+    private val blePlugin: OutGridBlePlugin by lazy { OutGridBlePlugin(applicationContext) }
+    private var lastRelayTimestampMs: Long = 0L
+    private val relayDedupCache = object : java.util.LinkedHashMap<String, Long>(200, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+            return size > 200
+        }
+    }
 
     private val servicePacketListener = { bytes: ByteArray, rssi: Int ->
         handleBackgroundPacket(bytes, rssi)
@@ -44,10 +51,19 @@ class OutGridMeshService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = buildOngoingNotification()
-        startForeground(notificationId, notification)
+        if (!isBackgroundServiceEnabled(this)) {
+            cancelPeriodicDozeWakeup()
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        // Initialize BLE Radio Engine in BALANCED mode for background duty cycling
+        if (intent?.action != ACTION_PERIODIC_SCAN_WAKEUP || !isForegroundStarted) {
+            val notification = buildOngoingNotification()
+            startForeground(notificationId, notification)
+            isForegroundStarted = true
+        }
+
+        // Initialize BLE Radio Engine according to active power profile
         BleRadioNativeDriver.initialize(applicationContext)
         BleRadioNativeDriver.addPacketListener(servicePacketListener)
         BleRadioNativeDriver.startScanning(lowLatency = false)
@@ -59,6 +75,7 @@ class OutGridMeshService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         instance = null
+        isForegroundStarted = false
         cancelPeriodicDozeWakeup()
         BleRadioNativeDriver.removePacketListener(servicePacketListener)
         BleRadioNativeDriver.stopScanning()
@@ -73,6 +90,7 @@ class OutGridMeshService : Service() {
             if (pType == 0x01) { // SOS_BEACON
                 triggerEmergencyNotification("🚨 ตรวจพบสัญญาณ SOS จากโหนดวิทยุใกล้เคียง (RSSI: ${rssi}dBm)")
             }
+            relayBackgroundPacketIfEligible(bytes, pType)
             return
         }
         // 2. 10B Canned Emergency or 13B Ultra-Compact SOS (Manufacturer ID 0x544F stripped by OS)
@@ -82,6 +100,33 @@ class OutGridMeshService : Service() {
                 triggerEmergencyNotification("🚨 ตรวจพบสัญญาณ SOS ฉุกเฉินจากโหนดวิทยุใกล้เคียง (RSSI: ${rssi}dBm)")
             }
         }
+    }
+
+    private fun relayBackgroundPacketIfEligible(bytes: ByteArray, packetType: Int) {
+        // Only relay packets with Standard TOG / Compact SOS layout (Magic 2B + Ver/Type 1B + TTL 1B)
+        if (bytes.size < 21) return
+        val ttl = bytes[3].toInt() and 0xff
+        if (ttl <= 1) return
+
+        val profile = BleRadioNativeDriver.getPowerProfile()
+        // In SURVIVAL/DEEP_HIBERNATION, relay ONLY critical SOS beacons
+        if ((profile == "SURVIVAL" || profile == "DEEP_HIBERNATION") && packetType != 0x01) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastRelayTimestampMs < 1500L) return // Rate limit: max 1 relay / 1.5s
+
+        val dedupKey = java.util.Arrays.hashCode(bytes.copyOfRange(0, Math.min(bytes.size, 13))).toString()
+        synchronized(relayDedupCache) {
+            if (relayDedupCache.containsKey(dedupKey)) return
+            relayDedupCache[dedupKey] = now
+        }
+
+        val relayed = bytes.copyOf()
+        relayed[3] = ((ttl - 1) and 0xff).toByte()
+        lastRelayTimestampMs = now
+        try {
+            blePlugin.transmitPacket(relayed, txPowerHigh = (packetType == 0x01))
+        } catch (_: Exception) {}
     }
 
     private fun triggerEmergencyNotification(message: String) {
@@ -104,9 +149,11 @@ class OutGridMeshService : Service() {
     }
 
     private fun schedulePeriodicDozeWakeup() {
+        if (!isBackgroundServiceEnabled(this)) return
         try {
+            cancelPeriodicDozeWakeup()
             val intent = Intent(this, OutGridMeshService::class.java).apply {
-                action = "ACTION_PERIODIC_SCAN_WAKEUP"
+                action = ACTION_PERIODIC_SCAN_WAKEUP
             }
             periodicWakeIntent = PendingIntent.getService(
                 this,
@@ -115,8 +162,23 @@ class OutGridMeshService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val triggerAt = SystemClock.elapsedRealtime() + SCAN_DUTY_INTERVAL_MS
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val intervalMs = resolveWakeupIntervalMs(BleRadioNativeDriver.getPowerProfile())
+            val triggerAt = SystemClock.elapsedRealtime() + intervalMs
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (alarmManager?.canScheduleExactAlarms() == true) {
+                    alarmManager?.setExactAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerAt,
+                        periodicWakeIntent!!
+                    )
+                } else {
+                    alarmManager?.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerAt,
+                        periodicWakeIntent!!
+                    )
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager?.setExactAndAllowWhileIdle(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
                     triggerAt,
@@ -201,7 +263,33 @@ class OutGridMeshService : Service() {
     }
 
     companion object {
+        private const val PREFS_NAME = "outgrid_mesh_prefs"
+        private const val KEY_BG_SERVICE_ENABLED = "outgrid_bg_service_enabled"
+        const val ACTION_PERIODIC_SCAN_WAKEUP = "ACTION_PERIODIC_SCAN_WAKEUP"
+
+        const val WAKEUP_INTERVAL_NORMAL_MS = 5 * 60 * 1000L   // 5 minutes
+        const val WAKEUP_INTERVAL_ECO_MS = 10 * 60 * 1000L     // 10 minutes
+        const val WAKEUP_INTERVAL_SURVIVAL_MS = 15 * 60 * 1000L // 15 minutes
+
         var instance: OutGridMeshService? = null
             private set
+
+        fun resolveWakeupIntervalMs(profile: String): Long {
+            return when (profile.uppercase()) {
+                "ECO" -> WAKEUP_INTERVAL_ECO_MS
+                "SURVIVAL", "DEEP_HIBERNATION" -> WAKEUP_INTERVAL_SURVIVAL_MS
+                else -> WAKEUP_INTERVAL_NORMAL_MS
+            }
+        }
+
+        fun isBackgroundServiceEnabled(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getBoolean(KEY_BG_SERVICE_ENABLED, true)
+        }
+
+        fun setBackgroundServiceEnabled(context: Context, enabled: Boolean) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_BG_SERVICE_ENABLED, enabled).apply()
+        }
     }
 }

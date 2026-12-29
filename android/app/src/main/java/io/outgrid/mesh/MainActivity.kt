@@ -75,12 +75,16 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Start 24/7 OutGrid Mesh Foreground Radio Service
-        val serviceIntent = Intent(this, OutGridMeshService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        // Start 24/7 OutGrid Mesh Foreground Radio Service only if enabled by user
+        if (OutGridMeshService.isBackgroundServiceEnabled(this)) {
+            val serviceIntent = Intent(this, OutGridMeshService::class.java)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+            } catch (_: Exception) {}
         }
     }
 
@@ -132,8 +136,8 @@ class MainActivity : AppCompatActivity() {
 
         webView.setBackgroundColor(Color.parseColor("#090d16"))
 
-        // Enable Chrome DevTools remote debugging
-        WebView.setWebContentsDebuggingEnabled(true)
+        // Enable Chrome DevTools remote debugging only in debug builds
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
         // Standard AndroidX AssetLoader handles secure https:// origin for ES Modules & WebCrypto
         val assetLoader = WebViewAssetLoader.Builder()
@@ -246,6 +250,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        BleRadioNativeDriver.setPacketListener(null)
+        if (!OutGridMeshService.isBackgroundServiceEnabled(this)) {
+            BleRadioNativeDriver.stopScanning()
+        }
+        androidBridge = null
         webView.destroy()
     }
 }

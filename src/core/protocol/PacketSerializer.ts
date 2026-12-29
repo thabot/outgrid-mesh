@@ -160,6 +160,9 @@ export class PacketSerializer {
 
     // 9. Payload Length
     const payloadLength = view.getUint16(37, false);
+    if (TOG_FIXED_METADATA_SIZE + payloadLength > buffer.length) {
+      throw new Error(`Packet payload truncated: need ${TOG_FIXED_METADATA_SIZE + payloadLength}, got ${buffer.length}`);
+    }
 
     // 10. Payload Data
     const payload = new Uint8Array(buffer.subarray(39, 39 + payloadLength));
