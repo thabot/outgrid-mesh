@@ -209,4 +209,25 @@ describe('Phase 11.7 & Phase 5: Protocol Bounds, Echo Suppression, H3 Reconstruc
     expect(content).not.toContain('BLE Coded PHY (E2EE 🔒)');
     expect(content).not.toContain('100% ส่งสำเร็จ 🔒');
   });
+
+  it('MainActivity, Hotspot server, Cloud Relay worker, and ChatMessageStore should enforce security hardening', () => {
+    const mainContent = fs.readFileSync(path.resolve('android/app/src/main/java/io/outgrid/mesh/MainActivity.kt'), 'utf-8');
+    expect(mainContent).toContain('settings.allowFileAccess = false');
+    expect(mainContent).toContain('override fun shouldOverrideUrlLoading(');
+    expect(mainContent).toContain('request?.origin?.host == "appassets.androidplatform.net"');
+
+    const hotspotContent = fs.readFileSync(path.resolve('android/app/src/main/java/io/outgrid/mesh/LocalHotspotSideloadService.kt'), 'utf-8');
+    expect(hotspotContent).toContain('Semaphore(4)');
+    expect(hotspotContent).toContain('soTimeout = 10000');
+
+    const workerContent = fs.readFileSync(path.resolve('workers/cloud-relay/src/index.ts'), 'utf-8');
+    expect(workerContent).toContain('MAX_PAYLOAD_BYTES = 16384');
+    expect(workerContent).toContain('checkRateLimit');
+    expect(workerContent).toContain('X-Delete-Token');
+    expect(workerContent).toContain('timingSafeEqual');
+
+    const chatContent = fs.readFileSync(path.resolve('src/core/state/ChatMessageStore.ts'), 'utf-8');
+    expect(chatContent).toContain('DEDUP_WINDOW_MS = 5 * 60 * 1000');
+    expect(chatContent).toContain('if (!isEncrypted && !isSos)');
+  });
 });

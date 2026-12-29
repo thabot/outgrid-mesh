@@ -20,7 +20,7 @@ export interface ICloudRelayEnvelope {
 export class CloudRelayClient {
   private apiConfig: ApiConfig;
   private fetchImpl: typeof fetch;
-  private uploadedIds = new Set<string>();
+  private uploadedIds = new Map<string, string>(); // bundleId -> deleteToken
   private maxTrackedIds = 500;
 
   constructor(apiConfig?: ApiConfig, customFetch?: typeof fetch) {
@@ -67,11 +67,19 @@ export class CloudRelayClient {
       });
       if (!res.ok) return false;
 
+      let deleteToken = '';
+      try {
+        const data = await res.json();
+        if (typeof data?.deleteToken === 'string') {
+          deleteToken = data.deleteToken;
+        }
+      } catch {}
+
       if (this.uploadedIds.size >= this.maxTrackedIds) {
-        const first = this.uploadedIds.values().next().value;
+        const first = this.uploadedIds.keys().next().value;
         if (first) this.uploadedIds.delete(first);
       }
-      this.uploadedIds.add(envelope.bundleId);
+      this.uploadedIds.set(envelope.bundleId, deleteToken);
       return true;
     } catch {
       return false;
@@ -105,16 +113,25 @@ export class CloudRelayClient {
     }
   }
 
-  public async acknowledgeBundle(bundleId: string): Promise<boolean> {
-    const url = this.apiConfig.resolveSignalingUrl(`/relay/bundles/${encodeURIComponent(bundleId)}`);
+  public async acknowledgeBundle(bundleId: string, recipientShortId?: string, deleteToken?: string): Promise<boolean> {
+    const cleanRecip = (recipientShortId || '').replace(/^#/, '').slice(0, 4).toUpperCase();
+    const token = deleteToken || this.uploadedIds.get(bundleId) || '';
+    const query = cleanRecip ? `?recipient=${encodeURIComponent(cleanRecip)}` : '';
+    const url = this.apiConfig.resolveSignalingUrl(`/relay/bundles/${encodeURIComponent(bundleId)}${query}`);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.apiConfig.getConfig().timeoutMs);
 
     try {
+      const headers: Record<string, string> = {};
+      if (token) headers['X-Delete-Token'] = token;
       const res = await this.fetchImpl(url, {
         method: 'DELETE',
+        headers,
         signal: controller.signal
       });
+      if (res.ok) {
+        this.uploadedIds.delete(bundleId);
+      }
       return res.ok;
     } catch {
       return false;

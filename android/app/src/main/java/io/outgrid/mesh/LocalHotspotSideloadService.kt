@@ -17,6 +17,7 @@ class LocalHotspotSideloadService(private val context: Context) {
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var httpServerSocket: java.net.ServerSocket? = null
     private var isHttpServerRunning: Boolean = false
+    private val connectionSlots = java.util.concurrent.Semaphore(4)
 
     fun startSideloadHotspot(onSuccess: (ssid: String) -> Unit, onError: (errorCode: Int) -> Unit) {
         startEmbeddedApkHttpServer()
@@ -60,8 +61,13 @@ class LocalHotspotSideloadService(private val context: Context) {
                 httpServerSocket = server
                 while (isHttpServerRunning && !server.isClosed) {
                     val client = try { server.accept() } catch (_: Exception) { break }
+                    if (!connectionSlots.tryAcquire()) {
+                        try { client.close() } catch (_: Exception) {}
+                        continue
+                    }
                     Thread {
                         try {
+                            client.soTimeout = 10000
                             client.use { sock ->
                                 val apkFile = getLocalApkFile()
                                 val out = sock.getOutputStream()
@@ -80,7 +86,10 @@ class LocalHotspotSideloadService(private val context: Context) {
                                     out.flush()
                                 }
                             }
-                        } catch (_: Exception) {}
+                        } catch (_: Exception) {
+                        } finally {
+                            connectionSlots.release()
+                        }
                     }.start()
                 }
             } catch (_: Exception) {

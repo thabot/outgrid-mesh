@@ -85,12 +85,13 @@ export class ChatMessageManager {
     let uploaded = 0;
     let downloaded = 0;
 
-    // 1. Uplink: push pending bundles (encrypted direct chats or SOS beacons)
+    // 1. Uplink: push ONLY E2EE-encrypted direct chats or critical SOS beacons (never plaintext chats)
     this.bundleStore.pruneExpired();
     const pending = this.bundleStore.getMissingBundlesForPeer(new Set());
     for (const bundle of pending) {
       let recipientShortId = 'FFFF';
       let isSos = bundle.priority === 0x0f;
+      let isEncrypted = false;
       try {
         const parsed = PacketSerializer.deserialize(bundle.bundleData);
         if (parsed.recipientHash && parsed.recipientHash.length >= 2) {
@@ -100,7 +101,12 @@ export class ChatMessageManager {
             .toUpperCase();
         }
         isSos = parsed.header.packetType === TOGPacketType.SOS_BEACON;
+        isEncrypted = (parsed.header.flags & ChatMessageManager.E2EE_FLAG_BIT) !== 0;
       } catch {}
+
+      if (!isEncrypted && !isSos) {
+        continue; // Security policy: never upload unencrypted direct chat to public Cloud Relay
+      }
 
       const ttlSeconds = Math.max(60, Math.round((bundle.expiresAt - Date.now()) / 1000));
       const ok = await this.cloudRelayClient.uploadBundle({
@@ -121,7 +127,7 @@ export class ChatMessageManager {
       try {
         const wireBytes = CloudRelayClient.decodeBase64ToBytes(env.payloadBase64);
         this.handleIncomingRadioPacket(wireBytes, -40);
-        await this.cloudRelayClient.acknowledgeBundle(env.bundleId);
+        await this.cloudRelayClient.acknowledgeBundle(env.bundleId, myPubHex);
         downloaded++;
       } catch {}
     }
@@ -134,7 +140,7 @@ export class ChatMessageManager {
   private static readonly BROADCAST_STORAGE_KEY = 'outgrid_chat_broadcast_v2';
   private static readonly PEER_PUBKEYS_STORAGE_KEY = 'outgrid_peer_pubkeys_v1';
   private static readonly DTN_BUNDLES_KEY = 'outgrid_dtn_bundles_v1';
-  private static readonly DEDUP_WINDOW_MS = 15000; // 15-second deduplication suppression window
+  private static readonly DEDUP_WINDOW_MS = 5 * 60 * 1000; // 5-minute replay suppression window
   private static readonly MAX_PERSISTED_BUNDLES = 200;
   public static readonly E2EE_FLAG_BIT = 0x01;
 

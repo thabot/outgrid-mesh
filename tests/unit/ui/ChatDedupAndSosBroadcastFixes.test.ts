@@ -108,8 +108,10 @@ describe('Chat Deduplication & SOS Delivery Fixes', () => {
       // Immediate duplicate within window
       expect(chatMessageManager.isDuplicatePacket(key, now + 100)).toBe(true);
       expect(chatMessageManager.isDuplicatePacket(key, now + 2000)).toBe(true);
-      // After window expiration (15 seconds)
-      expect(chatMessageManager.isDuplicatePacket(key, now + 16000)).toBe(false);
+      // Replay attempt after 16 seconds must still be suppressed (5-minute window)
+      expect(chatMessageManager.isDuplicatePacket(key, now + 16000)).toBe(true);
+      // After window expiration (5 minutes)
+      expect(chatMessageManager.isDuplicatePacket(key, now + 5 * 60 * 1000 + 1000)).toBe(false);
     });
   });
 

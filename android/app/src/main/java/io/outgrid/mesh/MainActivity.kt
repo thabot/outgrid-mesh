@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity() {
         androidBridge = OutGridAndroidBridge(this, webView)
         webView.addJavascriptInterface(androidBridge!!, "AndroidBridge")
         settings.databaseEnabled = true
-        settings.allowFileAccess = true
+        settings.allowFileAccess = false
         settings.allowContentAccess = true
         settings.cacheMode = WebSettings.LOAD_DEFAULT
 
@@ -146,6 +146,21 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         webView.webViewClient = object : WebViewClientCompat() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest
+            ): Boolean {
+                val host = request.url?.host
+                if (host == "appassets.androidplatform.net") {
+                    return false
+                }
+                // Open external links in system browser so untrusted pages cannot access AndroidBridge
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, request.url))
+                } catch (_: Exception) {}
+                return true
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -239,8 +254,12 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
-                // Grant camera / microphone WebRTC access for QR scanning & emergency voice clips
-                request?.grant(request.resources)
+                // Only grant camera/microphone WebRTC access to our local app origin
+                if (request?.origin?.host == "appassets.androidplatform.net") {
+                    request.grant(request.resources)
+                } else {
+                    request?.deny()
+                }
             }
         }
 
