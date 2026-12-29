@@ -7,6 +7,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: outgrid-android-play-release
+  cancel-in-progress: false
+
 jobs:
   build-and-release:
     name: Build APK and Publish Release
