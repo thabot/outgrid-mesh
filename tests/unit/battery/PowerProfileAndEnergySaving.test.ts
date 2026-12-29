@@ -141,5 +141,59 @@ describe('Emergency Power Profiles & 4-Tier Energy Saving Suite', () => {
       expect(content).toContain('@JavascriptInterface\n    fun boostScanPerformance');
       expect(content).toContain('BleRadioNativeDriver.boostScanPerformance');
     });
+
+    it('should prevent auto-boost in ECO/SURVIVAL and guard boostScanPerformance in SURVIVAL', () => {
+      const driverPath = path.resolve('android/app/src/main/java/io/outgrid/mesh/BleRadioNativeDriver.kt');
+      const content = fs.readFileSync(driverPath, 'utf-8');
+
+      expect(content).toContain('if (currentPowerProfile == "NORMAL")');
+      expect(content).toContain('if (currentPowerProfile == "SURVIVAL" || currentPowerProfile == "DEEP_HIBERNATION")');
+    });
+
+    it('should configure dynamic 5/10/15 minute Doze wakeup intervals in OutGridMeshService.kt', () => {
+      const servicePath = path.resolve('android/app/src/main/java/io/outgrid/mesh/OutGridMeshService.kt');
+      const content = fs.readFileSync(servicePath, 'utf-8');
+
+      expect(content).toContain('WAKEUP_INTERVAL_NORMAL_MS = 5 * 60 * 1000L');
+      expect(content).toContain('WAKEUP_INTERVAL_ECO_MS = 10 * 60 * 1000L');
+      expect(content).toContain('WAKEUP_INTERVAL_SURVIVAL_MS = 15 * 60 * 1000L');
+      expect(content).not.toContain('SCAN_DUTY_INTERVAL_MS = 60000L');
+      expect(content).toContain('ACTION_PERIODIC_SCAN_WAKEUP');
+      expect(content).toContain('isBackgroundServiceEnabled');
+    });
+
+    it('should support 24/7 background service toggle across mock bridge, dispatcher, Android bridge, BootReceiver, MainActivity, and UI', () => {
+      const mockBridge = new MockOutGridBridge();
+      expect(mockBridge.isBackgroundServiceEnabled()).toBe(true);
+      expect(mockBridge.setBackgroundServiceEnabled(false)).toBe(true);
+      expect(mockBridge.isBackgroundServiceEnabled()).toBe(false);
+      expect(mockBridge.setBackgroundServiceEnabled(true)).toBe(true);
+      expect(mockBridge.isBackgroundServiceEnabled()).toBe(true);
+
+      const dispatcher = NativeBridgeDispatcher.getInstance();
+      expect(dispatcher.setBackgroundServiceEnabled(false)).toBe(true);
+      expect(dispatcher.isBackgroundServiceEnabled()).toBe(false);
+      expect(dispatcher.setBackgroundServiceEnabled(true)).toBe(true);
+      expect(dispatcher.isBackgroundServiceEnabled()).toBe(true);
+
+      const bridgeContent = fs.readFileSync(path.resolve('android/app/src/main/java/io/outgrid/mesh/OutGridAndroidBridge.kt'), 'utf-8').replace(/\r\n/g, '\n');
+      expect(bridgeContent).toContain('@JavascriptInterface\n    fun setBackgroundServiceEnabled');
+      expect(bridgeContent).toContain('@JavascriptInterface\n    fun isBackgroundServiceEnabled');
+      expect(bridgeContent).toContain('BatteryManager.EXTRA_TEMPERATURE');
+      expect(bridgeContent).toContain('BatteryManager.EXTRA_VOLTAGE');
+      expect(bridgeContent).not.toContain('put("temperature", 32.5)');
+
+      const bootContent = fs.readFileSync(path.resolve('android/app/src/main/java/io/outgrid/mesh/BootReceiver.kt'), 'utf-8');
+      expect(bootContent).toContain('isBackgroundServiceEnabled');
+
+      const mainContent = fs.readFileSync(path.resolve('android/app/src/main/java/io/outgrid/mesh/MainActivity.kt'), 'utf-8');
+      expect(mainContent).toContain('BleRadioNativeDriver.setPacketListener(null)');
+      expect(mainContent).toContain('OutGridMeshService.isBackgroundServiceEnabled(this)');
+
+      const drawerContent = fs.readFileSync(path.resolve('src/ui/components/HamburgerDrawer.svelte'), 'utf-8');
+      expect(drawerContent).toContain('setBackgroundServiceEnabled');
+      expect(drawerContent).toContain('isBackgroundServiceEnabled');
+      expect(drawerContent).toContain('diag-list');
+    });
   });
 });

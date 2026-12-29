@@ -518,7 +518,7 @@
             <span class="active-avatar">{selectedRecipientAvatar}</span>
             <div>
               <span class="active-name">{selectedRecipientName}</span>
-              <span class="active-sec">● BLE Coded PHY (E2EE 🔒)</span>
+              <span class="active-sec">● BLE Radio (Local Mesh)</span>
             </div>
           </div>
           <span class="badge-saved">💾 บันทึกในเครื่อง</span>
@@ -539,7 +539,7 @@
                 </div>
                 <div class="photo-footer">
                   <span class="photo-badge">📷 WebP Chunked [16/16 Shards]</span>
-                  <span>100% ส่งสำเร็จ 🔒</span>
+                  <span>ส่งออกจากเครื่องแล้ว</span>
                 </div>
               </div>
             {/if}

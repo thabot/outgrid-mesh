@@ -70,6 +70,8 @@ describe('Sprint H: Android Native Build & Hardware Plugins', () => {
       expect(content.includes('BluetoothLeAdvertiser')).toBe(true);
       expect(content.includes('BluetoothLeScanner')).toBe(true);
       expect(content.includes('ScanFilter')).toBe(true);
+      expect(content.includes('ScanSettings.SCAN_MODE_BALANCED')).toBe(true);
+      expect(content.includes('ScanFilter.Builder().build()')).toBe(false);
     });
   });
 

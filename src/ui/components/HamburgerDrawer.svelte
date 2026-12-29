@@ -15,6 +15,7 @@
   import AcousticBeaconPanel from './AcousticBeaconPanel.svelte';
   import { i18n, SUPPORTED_LOCALES, type SupportedLocale } from '../../core/i18n/I18nStore';
   import { AuthManager } from '../../core/auth/AuthManager';
+  import { NativeBridgeDispatcher } from '../../core/native/NativeBridgeDispatcher';
 
   export let isOpen = false;
   export let appVersion = '1.1.0';
@@ -27,10 +28,29 @@
     userProfile = authManager.getProfile();
   } catch {}
 
+  let isBgServiceEnabled = true;
+
+  function loadBgServiceSetting() {
+    try {
+      isBgServiceEnabled = NativeBridgeDispatcher.getInstance().isBackgroundServiceEnabled();
+    } catch {
+      isBgServiceEnabled = true;
+    }
+  }
+
+  function toggleBackgroundService() {
+    const next = !isBgServiceEnabled;
+    isBgServiceEnabled = next;
+    try {
+      NativeBridgeDispatcher.getInstance().setBackgroundServiceEnabled(next);
+    } catch {}
+  }
+
   $: if (isOpen) {
     try {
       if (authManager) userProfile = authManager.getProfile();
     } catch {}
+    loadBgServiceSetting();
   }
 
   const currentLocaleStore = i18n.locale;
@@ -218,10 +238,30 @@
         {:else if currentSection === 'system'}
           <div class="sub-content system-diag">
             <h4>⚙️ {$translations.system_diag_title || 'ข้อมูลระบบ & การเชื่อมต่อ'}</h4>
+            <div class="service-toggle-card">
+              <div class="service-toggle-info">
+                <strong>🛡️ บริการเฝ้าระวังเบื้องหลัง 24 ชม. (24/7 Service)</strong>
+                <small>
+                  {#if isBgServiceEnabled}
+                    เปิดอยู่: คอยรับแจ้งเตือน SOS แม้ปิดหน้าจอหรือสลับแอป
+                  {:else}
+                    ปิดอยู่: ประหยัดแบตเตอรี่สูงสุด สแกน BLE เฉพาะตอนเปิดแอป
+                  {/if}
+                </small>
+              </div>
+              <input
+                type="checkbox"
+                role="switch"
+                class="service-toggle-input"
+                checked={isBgServiceEnabled}
+                on:change={toggleBackgroundService}
+                aria-label="เปิดหรือปิดบริการเฝ้าระวังเบื้องหลัง 24 ชม."
+              />
+            </div>
             <ul class="diag-list">
               <li><strong>Protocol:</strong> Thabot OutGrid Protocol (TOG v1.1)</li>
-              <li><strong>PHY Driver:</strong> BLE Coded PHY S=8 (Range 300m - 5km)</li>
-              <li><strong>Service:</strong> 24/7 Foreground Radio Service</li>
+              <li><strong>PHY Driver:</strong> BLE Legacy 1M (Broad Compatibility) / Coded PHY Auto</li>
+              <li><strong>Service:</strong> {isBgServiceEnabled ? '24/7 Foreground Radio Service (เปิด)' : 'Foreground Only (ประหยัดแบตเตอรี่)'}</li>
               <li><strong>Local Basemap:</strong> World Vector Basemap L2 (~5.4 MB Offline)</li>
               <li><strong>Creator:</strong> Thabot (&lt;thabo47@gmail.com&gt;)</li>
             </ul>
@@ -503,6 +543,44 @@
     color: #38bdf8;
     font-size: 0.95rem;
     font-weight: bold;
+  }
+
+  .service-toggle-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    background: #0f172a;
+    border: 1px solid #334155;
+  }
+
+  .service-toggle-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .service-toggle-info strong {
+    font-size: 0.85rem;
+    color: #f8fafc;
+  }
+
+  .service-toggle-info small {
+    font-size: 0.74rem;
+    color: #94a3b8;
+    line-height: 1.35;
+  }
+
+  .service-toggle-input {
+    width: 22px;
+    height: 22px;
+    accent-color: #38bdf8;
+    flex-shrink: 0;
+    cursor: pointer;
   }
 
   .drawer-footer {

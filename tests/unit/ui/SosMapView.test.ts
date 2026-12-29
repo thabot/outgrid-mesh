@@ -172,4 +172,15 @@ describe('NativeBridgeDispatcher & Flashlight SOS Safety Tests', () => {
     expect(mockBridge.stopSosStrobe()).toBe(true);
     expect(mockBridge.isSosStrobeOn()).toBe(false);
   });
+
+  it('should support offline/online dual-mode basemap switching with base path and tileerror fallback', async () => {
+    const fs = await import('fs');
+    const path = await import('path');
+    const content = fs.readFileSync(path.resolve('src/ui/components/SosMapView.svelte'), 'utf-8');
+    expect(content).toContain('${base}/data/world_basemap_l2.json');
+    expect(content).toContain('syncMapConnectivityLayers');
+    expect(content).toContain('vectorBasemapLoaded');
+    expect(content).toContain('tileerror');
+    expect(content).toContain('ODBL_ATTRIBUTION');
+  });
 });
