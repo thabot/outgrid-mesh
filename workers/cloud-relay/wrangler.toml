@@ -4,4 +4,4 @@ compatibility_date = "2026-01-01"
 
 [[kv_namespaces]]
 binding = "OUTGRID_RELAY_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "215ed6b8e08b468cbe60fce82a9afc57"
