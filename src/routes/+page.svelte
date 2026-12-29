@@ -23,6 +23,7 @@
     peerDiscoveryManager
   } from '../core/state/PeerDiscoveryStore';
   import { unreadChatCountStore, chatMessageManager, incomingMessageAlertStore } from '../core/state/ChatMessageStore';
+  import { CloudRelayClient } from '../core/network/CloudRelayClient';
   import { AuthManager } from '../core/auth/AuthManager';
   import { OneTapSosEngine, SosStatusCategory } from '../core/state/OneTapSosEngine';
   import { NativeBridgeDispatcher } from '../core/native/NativeBridgeDispatcher';
@@ -369,6 +370,7 @@
 
   let isInternetOnline = typeof navigator !== 'undefined' ? navigator.onLine : false;
   let incomingMsgTimeout: any = null;
+  let cloudRelayInterval: any = null;
 
   function updateOnlineState() {
     const nativeVal = NativeBridgeDispatcher.getInstance().isInternetConnected();
@@ -376,6 +378,9 @@
       isInternetOnline = nativeVal;
     } else if (typeof navigator !== 'undefined') {
       isInternetOnline = navigator.onLine;
+    }
+    if (isInternetOnline) {
+      chatMessageManager.syncCloudRelay(true).catch(() => {});
     }
   }
 
@@ -391,11 +396,17 @@
     myProfile = auth.getProfile();
     const numericNodeId = auth.getNumericShortNodeId();
 
+    chatMessageManager.setCloudRelayClient(new CloudRelayClient());
     updateOnlineState();
     if (typeof window !== 'undefined') {
       window.addEventListener('online', updateOnlineState);
       window.addEventListener('offline', updateOnlineState);
     }
+    cloudRelayInterval = setInterval(() => {
+      if (isInternetOnline) {
+        chatMessageManager.syncCloudRelay(true).catch(() => {});
+      }
+    }, 60000);
 
     peerDiscoveryManager.startPresenceBroadcaster(numericNodeId);
 
@@ -410,6 +421,7 @@
 
   onDestroy(() => {
     if (incomingMsgTimeout) clearTimeout(incomingMsgTimeout);
+    if (cloudRelayInterval) clearInterval(cloudRelayInterval);
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', updateOnlineState);
       window.removeEventListener('offline', updateOnlineState);
