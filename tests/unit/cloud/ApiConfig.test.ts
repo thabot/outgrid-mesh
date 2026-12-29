@@ -6,7 +6,7 @@ describe('ApiConfig - Task 9.5 Unit Tests', () => {
     const apiConfig = new ApiConfig();
     const config = apiConfig.getConfig();
 
-    expect(config.workerUrl).toBe('https://api.outgrid-mesh.workers.dev');
+    expect(config.workerUrl).toBe('https://outgrid-cloud-relay.thabot47.workers.dev');
     expect(config.pagesUrl).toBe('https://outgrid-rescue.pages.dev');
     expect(config.isCustom).toBe(false);
     expect(config.timeoutMs).toBe(5000);
@@ -45,9 +45,9 @@ describe('ApiConfig - Task 9.5 Unit Tests', () => {
 
   it('should resolve signaling and spatial URLs properly', () => {
     const apiConfig = new ApiConfig();
-    expect(apiConfig.resolveSignalingUrl('/signal')).toBe('https://api.outgrid-mesh.workers.dev/signal');
-    expect(apiConfig.resolveSignalingUrl('ws-connect')).toBe('https://api.outgrid-mesh.workers.dev/ws-connect');
-    expect(apiConfig.resolveSpatialD1Url('8865234567fffff')).toBe('https://api.outgrid-mesh.workers.dev/spatial/8865234567fffff');
+    expect(apiConfig.resolveSignalingUrl('/signal')).toBe('https://outgrid-cloud-relay.thabot47.workers.dev/signal');
+    expect(apiConfig.resolveSignalingUrl('ws-connect')).toBe('https://outgrid-cloud-relay.thabot47.workers.dev/ws-connect');
+    expect(apiConfig.resolveSpatialD1Url('8865234567fffff')).toBe('https://outgrid-cloud-relay.thabot47.workers.dev/spatial/8865234567fffff');
   });
 
   it('should export and import configuration JSON correctly', () => {

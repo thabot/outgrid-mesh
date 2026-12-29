@@ -21,7 +21,7 @@ export interface ApiStatus {
 }
 
 export class ApiConfig {
-  public static readonly DEFAULT_WORKER_URL = 'https://api.outgrid-mesh.workers.dev';
+  public static readonly DEFAULT_WORKER_URL = 'https://outgrid-cloud-relay.thabot47.workers.dev';
   public static readonly DEFAULT_PAGES_URL = 'https://outgrid-rescue.pages.dev';
   public static readonly DEFAULT_TIMEOUT_MS = 5000;
   public static readonly DEFAULT_RETRY_ATTEMPTS = 3;
