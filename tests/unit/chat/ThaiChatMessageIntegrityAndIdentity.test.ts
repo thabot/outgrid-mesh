@@ -108,7 +108,7 @@ describe('Thai Chat Message Integrity & Device Identity Verification', () => {
     } catch {}
 
     const senderShortId = 0x5d72; // Peer #5D72
-    const now = Date.now();
+    const now = Date.now() + 1000; // Distinct timestamp to isolate from prior test within the same ms
 
     // 1. Simulate arrival of truncated compact message ("สบาย")
     const compactMsg: ICompactDirectChat = {

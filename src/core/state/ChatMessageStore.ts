@@ -616,7 +616,7 @@ export class ChatMessageManager {
           };
 
           this.directMessagesStore.update(msgs => {
-            const existingIdx = msgs.findIndex(m => m.id === newMsg.id || (m.sender.includes(senderHex) && Math.abs(m.timestamp - now) < 5000));
+            const existingIdx = msgs.findIndex(m => !m.isSelf && (m.id === newMsg.id || (m.sender.includes(senderHex) && Math.abs(m.timestamp - now) < 5000)));
             if (existingIdx >= 0) {
               if (msgs[existingIdx].text.length < newMsg.text.length) {
                 const next = [...msgs];
