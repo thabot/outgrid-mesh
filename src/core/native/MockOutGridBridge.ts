@@ -234,6 +234,17 @@ export class MockOutGridBridge {
     return true;
   }
 
+  private backgroundServiceEnabled: boolean = true;
+
+  public setBackgroundServiceEnabled(enabled: boolean): boolean {
+    this.backgroundServiceEnabled = enabled;
+    return true;
+  }
+
+  public isBackgroundServiceEnabled(): boolean {
+    return this.backgroundServiceEnabled;
+  }
+
   public isPerformanceBoosted(): boolean {
     return this.performanceBoosted;
   }

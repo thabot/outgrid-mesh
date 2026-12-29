@@ -7,6 +7,7 @@
    * License: AGPL-3.0 + Commercial Rights Reserved to Thabot
    */
   import { onMount, onDestroy, createEventDispatcher } from 'svelte';
+  import { base } from '$app/paths';
   import type { Map as LeafletMap, LayerGroup as LeafletLayerGroup } from 'leaflet';
   import { latLngToCell, gridDisk, cellToBoundary } from 'h3-js';
   import { ODBL_ATTRIBUTION } from '../../core/spatial/TileProxyClient';
@@ -60,6 +61,8 @@
   let vectorBasemapLayer: LeafletLayerGroup | null = null;
   let h3GridLayer: LeafletLayerGroup | null = null;
   let tileLayerRef: any = null;
+  let vectorBasemapLoaded = false;
+  let tileErrorFallbackActive = false;
 
   // Persistent User Position and Zoom Level
   let myPos: { lat: number; lng: number } = { lat: 13.7563, lng: 100.5018 };
@@ -488,8 +491,14 @@
 
   async function loadOfflineVectorBasemap() {
     if (!map || !L || !vectorBasemapLayer) return;
+    if (vectorBasemapLoaded) {
+      if (!map.hasLayer(vectorBasemapLayer)) {
+        vectorBasemapLayer.addTo(map);
+      }
+      return;
+    }
     try {
-      const resp = await fetch('/data/world_basemap_l2.json');
+      const resp = await fetch(`${base}/data/world_basemap_l2.json`);
       if (resp.ok) {
         const geojson = await resp.json();
         vectorBasemapLayer.clearLayers();
@@ -518,10 +527,33 @@
             });
           }
         }).addTo(vectorBasemapLayer);
+        vectorBasemapLoaded = true;
       }
     } catch (err) {
       console.warn('Offline basemap load fallback:', err);
     }
+  }
+
+  function syncMapConnectivityLayers(online: boolean) {
+    if (!map || !L) return;
+    if (online && !tileErrorFallbackActive) {
+      if (tileLayerRef && !map.hasLayer(tileLayerRef)) {
+        tileLayerRef.addTo(map);
+      }
+      if (vectorBasemapLayer && map.hasLayer(vectorBasemapLayer)) {
+        map.removeLayer(vectorBasemapLayer);
+      }
+    } else {
+      if (vectorBasemapLayer && !map.hasLayer(vectorBasemapLayer)) {
+        vectorBasemapLayer.addTo(map);
+      }
+      loadOfflineVectorBasemap();
+    }
+  }
+
+  $: if (map) {
+    if (isOnline) tileErrorFallbackActive = false;
+    syncMapConnectivityLayers(isOnline);
   }
 
   function getH3ResolutionForZoom(zoom: number): number {
@@ -602,14 +634,20 @@
 
     tileLayerRef = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19
-    }).addTo(map);
+    });
+    tileLayerRef.on('tileerror', () => {
+      if (!tileErrorFallbackActive) {
+        tileErrorFallbackActive = true;
+        syncMapConnectivityLayers(false);
+      }
+    });
 
-    vectorBasemapLayer = L.layerGroup().addTo(map);
+    vectorBasemapLayer = L.layerGroup();
     h3GridLayer = L.layerGroup().addTo(map);
     ringsLayer = L.layerGroup().addTo(map);
     markersLayer = L.layerGroup().addTo(map);
 
-    loadOfflineVectorBasemap();
+    syncMapConnectivityLayers(isOnline);
 
     map.on('zoomend', () => {
       if (map) {

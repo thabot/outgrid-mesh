@@ -154,7 +154,7 @@
       content: `ตรวจพบสัญญาณ SOS ผ่านคลื่นวิทยุ BLE ระยะห่างประมาณ ~${alertObj.distanceMeters} ม. พิกัด (${alertObj.lat.toFixed(4)}, ${alertObj.lng.toFixed(4)})`,
       timestamp: alertObj.timestamp,
       signature: new Uint8Array(64),
-      isVerified: true
+      isVerified: false
     };
     activeCrisisFeedItems = [feedItem, ...activeCrisisFeedItems];
   }
@@ -205,7 +205,7 @@
             if (!senderHex) senderHex = 'NODE';
             const senderNodeId = `#${senderHex}`;
 
-            const myPubHex = Array.from(myProfile.keyPair.publicKey).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 4).toUpperCase();
+            const myPubHex = (myProfile.nodeId || '').slice(0, 4).toUpperCase();
             if (senderHex === myPubHex) return;
 
             let lat = 13.7563;
@@ -248,7 +248,7 @@
         const senderHex = canned.senderShortId.toString(16).padStart(4, '0').toUpperCase();
         const senderNodeId = `#${senderHex}`;
 
-        const myPubHex = Array.from(myProfile.keyPair.publicKey).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 4).toUpperCase();
+        const myPubHex = (myProfile.nodeId || '').slice(0, 4).toUpperCase();
         if (senderHex === myPubHex) return;
 
         const catLabel = OneTapSosEngine.getCannedStatusLabel(canned.statusCode);

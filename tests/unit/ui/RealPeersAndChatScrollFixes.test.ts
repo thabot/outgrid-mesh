@@ -68,11 +68,13 @@ describe('Zero-Mock Real Map Peers, Chat Auto-Scroll & Offline BLE Verification'
     expect(content).toContain('directScrollContainer.scrollTop = directScrollContainer.scrollHeight');
   });
 
-  it('should verify BleRadioNativeDriver has legacy scanning enabled and open fallback filter', () => {
+  it('should verify BleRadioNativeDriver uses hardware ScanFilter without open fallback filter', () => {
     const driverPath = path.resolve('android/app/src/main/java/io/outgrid/mesh/BleRadioNativeDriver.kt');
     const content = fs.readFileSync(driverPath, 'utf-8');
 
     expect(content).toContain('.setLegacy(true)');
-    expect(content).toContain('ScanFilter.Builder().build()');
+    expect(content).toContain('setServiceUuid(TOG_PARCEL_UUID)');
+    expect(content).toContain('setManufacturerData(TOG_MANUFACTURER_ID, byteArrayOf())');
+    expect(content).not.toContain('ScanFilter.Builder().build()');
   });
 });

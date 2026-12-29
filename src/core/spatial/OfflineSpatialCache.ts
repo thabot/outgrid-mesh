@@ -85,4 +85,43 @@ export class OfflineSpatialCache {
     this.cache.clear();
     this.currentBytes = 0;
   }
+
+  /**
+   * Serializes cache snapshot to a persistent key-value storage adapter (e.g. IndexedDB / localStorage wrapper)
+   */
+  public exportSnapshot(): Array<{ tileKey: string; base64: string }> {
+    const entries: Array<{ tileKey: string; base64: string }> = [];
+    for (const [tileKey, item] of this.cache.entries()) {
+      let binary = '';
+      for (let i = 0; i < item.data.length; i++) {
+        binary += String.fromCharCode(item.data[i]);
+      }
+      const base64 = typeof btoa !== 'undefined'
+        ? btoa(binary)
+        : Buffer.from(item.data).toString('base64');
+      entries.push({ tileKey, base64 });
+    }
+    return entries;
+  }
+
+  /**
+   * Restores cached tiles from a persistent snapshot while respecting LRU capacity quota
+   */
+  public importSnapshot(entries: Array<{ tileKey: string; base64: string }>): number {
+    let loaded = 0;
+    for (const entry of entries) {
+      try {
+        const binaryString = typeof atob !== 'undefined'
+          ? atob(entry.base64)
+          : Buffer.from(entry.base64, 'base64').toString('binary');
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) {
+          bytes[i] = binaryString.charCodeAt(i);
+        }
+        this.put(entry.tileKey, bytes);
+        loaded++;
+      } catch {}
+    }
+    return loaded;
+  }
 }

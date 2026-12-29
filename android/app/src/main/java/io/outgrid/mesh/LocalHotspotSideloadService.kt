@@ -53,7 +53,10 @@ class LocalHotspotSideloadService(private val context: Context) {
         isHttpServerRunning = true
         Thread {
             try {
-                val server = java.net.ServerSocket(8080)
+                val server = java.net.ServerSocket().apply {
+                    reuseAddress = true
+                    bind(java.net.InetSocketAddress(8080))
+                }
                 httpServerSocket = server
                 while (isHttpServerRunning && !server.isClosed) {
                     val client = try { server.accept() } catch (_: Exception) { break }
@@ -96,6 +99,27 @@ class LocalHotspotSideloadService(private val context: Context) {
             reservation?.close()
             reservation = null
         }
+    }
+
+    fun resolveLocalHotspotIp(): String {
+        try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name.lowercase()
+                if (name.contains("ap") || name.contains("wlan") || name.contains("swlan") || name.contains("p2p")) {
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                            return addr.hostAddress ?: continue
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return "192.168.49.1"
     }
 
     fun getLocalApkFile(): File? {

@@ -11,6 +11,10 @@ import { NativeBridgeDispatcher } from '../native/NativeBridgeDispatcher';
 import { PacketSerializer, type ICompactDirectChat } from '../protocol/PacketSerializer';
 import { TOG_MAGIC, TOGPacketType, TOGPriority, type ITOGPacket } from '../protocol/TOGPacket';
 import { AuthManager } from '../auth/AuthManager';
+import { CryptoEngine } from '../crypto/CryptoEngine';
+import { BundleStore } from '../dtn/BundleStore';
+import { HopGovernance } from '../dtn/HopGovernance';
+import { Fragmenter, Reassembler, MAX_FRAGMENT_CHUNK_SIZE } from '../protocol/Fragmenter';
 import { peerDiscoveryManager } from './PeerDiscoveryStore';
 
 export interface IIncomingMessageAlert {
@@ -57,13 +61,166 @@ export class ChatMessageManager {
   private auth = new AuthManager();
   private unsubscribeRadio: (() => void) | null = null;
   private seenPacketMap = new Map<string, number>();
+  private bundleStore = new BundleStore();
+  private reassembler = new Reassembler();
+  private relayJitterEnabled = true;
+  private peerPublicKeys = new Map<string, Uint8Array>();
 
   private static readonly DIRECT_STORAGE_KEY = 'outgrid_chat_direct_v2';
   private static readonly BROADCAST_STORAGE_KEY = 'outgrid_chat_broadcast_v2';
+  private static readonly PEER_PUBKEYS_STORAGE_KEY = 'outgrid_peer_pubkeys_v1';
+  private static readonly DTN_BUNDLES_KEY = 'outgrid_dtn_bundles_v1';
   private static readonly DEDUP_WINDOW_MS = 15000; // 15-second deduplication suppression window
+  private static readonly MAX_PERSISTED_BUNDLES = 200;
+  public static readonly E2EE_FLAG_BIT = 0x01;
+
+  public registerPeerPublicKey(shortNodeId: string, publicKey: Uint8Array): void {
+    const key = shortNodeId.replace(/^#/, '').slice(0, 4).toUpperCase();
+    this.peerPublicKeys.set(key, publicKey);
+    this.savePeerPublicKeys();
+  }
+
+  public getPeerPublicKey(shortNodeId: string): Uint8Array | undefined {
+    const key = shortNodeId.replace(/^#/, '').slice(0, 4).toUpperCase();
+    return this.peerPublicKeys.get(key);
+  }
+
+  private savePeerPublicKeys(): void {
+    try {
+      const g: any = typeof globalThis !== 'undefined' ? globalThis : null;
+      const storage = g ? g['localStorage'] : null;
+      if (!storage) return;
+      const serialized: Record<string, string> = {};
+      for (const [k, bytes] of this.peerPublicKeys.entries()) {
+        serialized[k] = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+      }
+      storage.setItem(ChatMessageManager.PEER_PUBKEYS_STORAGE_KEY, JSON.stringify(serialized));
+    } catch {}
+  }
+
+  private loadPeerPublicKeys(): void {
+    try {
+      const g: any = typeof globalThis !== 'undefined' ? globalThis : null;
+      const storage = g ? g['localStorage'] : null;
+      if (!storage) return;
+      const raw = storage.getItem(ChatMessageManager.PEER_PUBKEYS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, hex] of Object.entries(parsed)) {
+          if (typeof hex === 'string' && hex.length === 64) {
+            const bytes = new Uint8Array(32);
+            for (let i = 0; i < 32; i++) {
+              bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+            }
+            this.peerPublicKeys.set(k, bytes);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  /**
+   * Slices a large payload (long Thai text, compressed WebP image, or Opus voice memo)
+   * into MTU-safe fragments via Fragmenter and transmits each wire frame.
+   */
+  public sendFragmentedPayload(
+    messageId: bigint,
+    payload: Uint8Array,
+    chunkSize: number = MAX_FRAGMENT_CHUNK_SIZE
+  ): Uint8Array[] {
+    const fragments = Fragmenter.slice(messageId, payload, chunkSize);
+    const wireFrames: Uint8Array[] = [];
+    for (const frag of fragments) {
+      const frame = Fragmenter.serializeFragment(frag);
+      wireFrames.push(frame);
+      try {
+        this.dispatcher.transmitRadioPacket(frame, true);
+      } catch {}
+    }
+    return wireFrames;
+  }
+
+  /**
+   * Reassembles an incoming serialized fragment (supports out-of-order arrival).
+   * Returns complete payload once all chunks arrive, or null while waiting for remaining chunks.
+   */
+  public handleIncomingFragment(frame: Uint8Array): Uint8Array | null {
+    try {
+      const frag = Fragmenter.deserializeFragment(frame);
+      return this.reassembler.ingestFragment(frag);
+    } catch {
+      return null;
+    }
+  }
+
+  public setRelayJitterEnabled(enabled: boolean): void {
+    this.relayJitterEnabled = enabled;
+  }
+
+  public getBundleStore(): BundleStore {
+    return this.bundleStore;
+  }
+
+  public markBundleDelivered(messageId: string): boolean {
+    const bundle = this.bundleStore.getBundle(messageId);
+    if (!bundle) return false;
+    this.bundleStore.deleteBundle(messageId);
+    return true;
+  }
+
+  public flushPendingBundles(isCarriedByMule: boolean = false): number {
+    this.bundleStore.pruneExpired();
+    const pending = this.bundleStore.getMissingBundlesForPeer(new Set());
+    let sent = 0;
+    for (const bundle of pending) {
+      HopGovernance.processHop(bundle, isCarriedByMule);
+      try {
+        this.dispatcher.transmitRadioPacket(bundle.bundleData, true);
+        sent++;
+      } catch {}
+    }
+    return sent;
+  }
+
+  private relayPacketIfEligible(packet: ITOGPacket, senderHex: string, myPubHex: string): boolean {
+    if (!packet.header || packet.header.ttlHops <= 1) return false;
+    if (senderHex === myPubHex) return false;
+
+    const relayKey = `relay:${senderHex}:${packet.messageId.toString()}`;
+    if (this.isDuplicatePacket(relayKey, Date.now())) {
+      return false;
+    }
+
+    const relayedPacket: ITOGPacket = {
+      ...packet,
+      header: {
+        ...packet.header,
+        ttlHops: packet.header.ttlHops - 1
+      }
+    };
+
+    try {
+      const relayedBytes = PacketSerializer.serialize(relayedPacket);
+      if (this.relayJitterEnabled && typeof setTimeout !== 'undefined') {
+        const delayMs = 150 + Math.floor(Math.random() * 450);
+        setTimeout(() => {
+          try {
+            this.dispatcher.transmitRadioPacket(relayedBytes, true);
+          } catch {}
+        }, delayMs);
+      } else {
+        this.dispatcher.transmitRadioPacket(relayedBytes, true);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   constructor() {
     this.loadPersistedMessages();
+    this.loadPeerPublicKeys();
     this.initRadioPacketListener();
   }
 
@@ -314,7 +471,7 @@ export class ChatMessageManager {
             isSelf: false,
             text: compact.textPayload,
             time: timeStr,
-            hops: '1 Hop 🔒',
+            hops: '1 Hop',
             recipientId: senderHex,
             timestamp: now,
             isUnread: !isCurrentlyChatting
@@ -366,13 +523,39 @@ export class ChatMessageManager {
           .join('')
           .toUpperCase();
         const isForMe = isBroadcast || recipientHex === myPubHex || recipientHex === 'FFFF';
-        if (!isForMe) return;
+        if (!isForMe) {
+          // Multi-Hop Relay: forward packets addressed to other nodes if TTL > 1
+          this.relayPacketIfEligible(packet, senderHex, myPubHex);
+          return;
+        }
 
-        const text = new TextDecoder('utf-8').decode(packet.payload);
-        const dedupKey = `std:${senderHex}:${packet.messageId.toString()}:${text}`;
+        const isEncrypted = (packet.header.flags & ChatMessageManager.E2EE_FLAG_BIT) !== 0;
+        let text: string;
+        if (isEncrypted) {
+          const senderPubKey = this.getPeerPublicKey(senderHex);
+          if (senderPubKey) {
+            try {
+              const sessionKey = CryptoEngine.deriveSessionKey(profile.keyPair.privateKey, senderPubKey);
+              const decrypted = CryptoEngine.decrypt(packet.payload, sessionKey);
+              text = new TextDecoder('utf-8').decode(decrypted);
+            } catch {
+              text = '🔒 [ไม่สามารถถอดรหัสข้อความได้]';
+            }
+          } else {
+            text = '🔒 [ข้อความเข้ารหัส — ยังไม่มีคีย์คู่สนทนา]';
+          }
+        } else {
+          text = new TextDecoder('utf-8').decode(packet.payload);
+        }
+
+        const dedupKey = `std:${senderHex}:${packet.messageId.toString()}:${isEncrypted ? 'enc' : text}`;
         if (this.isDuplicatePacket(dedupKey, now)) {
           return; // Suppress duplicate standard packets
         }
+
+        const initialTtl = isBroadcast ? 15 : 4;
+        const hopsUsed = Math.max(1, initialTtl - packet.header.ttlHops + 1);
+        const hopLabel = `${hopsUsed} ${hopsUsed === 1 ? 'Hop' : 'Hops'}${isEncrypted ? ' 🔒' : ''}`;
 
         const msgId = `d-${packet.messageId.toString()}`;
         const bcastId = `b-${packet.messageId.toString()}`;
@@ -386,7 +569,7 @@ export class ChatMessageManager {
                 next[existingIdx] = {
                   ...next[existingIdx],
                   text,
-                  hops: `${packet.header.ttlHops} Hops`
+                  hops: hopLabel
                 };
                 this.savePersistedMessages(get(this.directMessagesStore), next);
                 return next;
@@ -400,7 +583,7 @@ export class ChatMessageManager {
                 sender: `โหนด ${senderNodeId}`,
                 text,
                 time: timeStr,
-                hops: `${packet.header.ttlHops} Hops`,
+                hops: hopLabel,
                 timestamp: now
               }
             ];
@@ -415,6 +598,8 @@ export class ChatMessageManager {
             time: timeStr,
             isBroadcast: true
           });
+          // Multi-Hop Relay for Broadcast messages (deduplicated)
+          this.relayPacketIfEligible(packet, senderHex, myPubHex);
         } else {
           peerDiscoveryManager.addFriendPeer(senderNodeId);
           const isCurrentlyChatting = activeRecip && activeRecip.toUpperCase().includes(senderHex.toUpperCase());
@@ -424,7 +609,7 @@ export class ChatMessageManager {
             isSelf: false,
             text,
             time: timeStr,
-            hops: '1 Hop 🔒',
+            hops: hopLabel,
             recipientId: senderNodeId,
             timestamp: now,
             isUnread: !isCurrentlyChatting
@@ -475,6 +660,22 @@ export class ChatMessageManager {
     return hash || 0x4c55;
   }
 
+  private getMySenderPubkeyHash(profile: ReturnType<AuthManager['getProfile']>): Uint8Array {
+    try {
+      if (profile.nodeId && /^[0-9a-fA-F]{4,}$/.test(profile.nodeId)) {
+        const padded = profile.nodeId.padEnd(16, '0').slice(0, 16);
+        const bytes = new Uint8Array(8);
+        for (let i = 0; i < 8; i++) {
+          bytes[i] = parseInt(padded.slice(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
+      }
+      return CryptoEngine.computeKeyHash(profile.keyPair.publicKey);
+    } catch {
+      return profile.keyPair.publicKey.slice(0, 8);
+    }
+  }
+
   public sendDirectMessage(recipientId: string, text: string): boolean {
     peerDiscoveryManager.addFriendPeer(recipientId);
     const profile = this.auth.getProfile();
@@ -489,6 +690,9 @@ export class ChatMessageManager {
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const recipientShortId = this.parseRecipientShortId(recipientId);
 
+    const recipientPubKey = this.getPeerPublicKey(recipientId);
+    const shouldEncrypt = Boolean(recipientPubKey && recipientPubKey.length === 32);
+
     // Save outgoing message locally
     const outgoingMsg: IChatMessage = {
       id: `d-${now}`,
@@ -496,7 +700,7 @@ export class ChatMessageManager {
       isSelf: true,
       text,
       time: timeStr,
-      hops: '1 Hop 🔒',
+      hops: shouldEncrypt ? '1 Hop 🔒' : '1 Hop',
       recipientId,
       timestamp: now,
       isUnread: false
@@ -508,10 +712,18 @@ export class ChatMessageManager {
       return next;
     });
 
-    // Transmit Radio Packets (both standard TOG and compact frame)
+    // Transmit Radio Packets (encrypted Standard TOG when key paired, otherwise standard/compact)
     try {
       const textEncoder = new TextEncoder();
-      const payloadBytes = textEncoder.encode(text);
+      const plainBytes = textEncoder.encode(text);
+      let wirePayload = plainBytes;
+      let packetFlags = 0;
+
+      if (shouldEncrypt && recipientPubKey) {
+        const sessionKey = CryptoEngine.deriveSessionKey(profile.keyPair.privateKey, recipientPubKey);
+        wirePayload = CryptoEngine.encrypt(plainBytes, sessionKey);
+        packetFlags = ChatMessageManager.E2EE_FLAG_BIT;
+      }
 
       const recipientHash = new Uint8Array(8);
       recipientHash[0] = (recipientShortId >> 8) & 0xff;
@@ -524,23 +736,43 @@ export class ChatMessageManager {
           packetType: TOGPacketType.DIRECT_CHAT,
           ttlHops: 4,
           priority: TOGPriority.NORMAL,
-          flags: 0,
+          flags: packetFlags,
           reserved: 0
         },
         messageId: BigInt(now),
-        senderPubkeyHash: profile.keyPair.publicKey.slice(0, 8),
+        senderPubkeyHash: this.getMySenderPubkeyHash(profile),
         recipientHash,
         targetH3Index: 0n,
-        payloadLength: payloadBytes.length,
-        payload: payloadBytes
+        payloadLength: wirePayload.length,
+        payload: wirePayload
       };
 
       const wireBytes = PacketSerializer.serialize(directPacket);
 
-      // If message fits within 14 bytes (legacy BLE limit), send compact frame
-      // If message is longer than 14 bytes (e.g. Thai text "สบายดีไหม"), send standard TOG packet
-      // NEVER send truncated compact frame for messages > 14 bytes as that causes loss of text!
-      if (payloadBytes.length <= 14) {
+      // Enqueue into DTN BundleStore for cross-block Store-and-Forward if recipient is not directly reachable
+      const peersNow = get(peerDiscoveryManager.getStore());
+      const normalizedRecip = recipientId.toUpperCase();
+      const recipientPeer = Array.from(peersNow.values()).find(
+        (p) => p.shortNodeId.toUpperCase() === normalizedRecip && p.hasRealSignal
+      );
+      if (!recipientPeer) {
+        this.bundleStore.storeBundle({
+          id: `bundle-${now}`,
+          bundleData: wireBytes,
+          priority: 0x08,
+          createdAt: now,
+          expiresAt: now + HopGovernance.getExtendedTtl(false),
+          hopCount: 0,
+          isHopFrozen: false,
+          destinationH3: 0n,
+          triageLevel: 0x02,
+          custodianNodeId: myPubHex
+        });
+      }
+
+      // If message fits within 14 bytes (legacy BLE limit) AND not E2EE, send compact frame
+      // If message is encrypted or > 14 bytes (e.g. Thai text), send standard TOG packet
+      if (!shouldEncrypt && plainBytes.length <= 14) {
         const compactMsg: ICompactDirectChat = {
           senderShortId: myNumericShortId,
           recipientShortId,
@@ -601,7 +833,7 @@ export class ChatMessageManager {
           reserved: 0
         },
         messageId: BigInt(now),
-        senderPubkeyHash: profile.keyPair.publicKey.slice(0, 8),
+        senderPubkeyHash: this.getMySenderPubkeyHash(profile),
         recipientHash: new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
         targetH3Index: 0n,
         payloadLength: payloadBytes.length,
