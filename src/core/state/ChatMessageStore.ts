@@ -15,6 +15,7 @@ import { CryptoEngine } from '../crypto/CryptoEngine';
 import { BundleStore } from '../dtn/BundleStore';
 import { HopGovernance } from '../dtn/HopGovernance';
 import { Fragmenter, Reassembler, MAX_FRAGMENT_CHUNK_SIZE } from '../protocol/Fragmenter';
+import { CloudRelayClient } from '../network/CloudRelayClient';
 import { peerDiscoveryManager } from './PeerDiscoveryStore';
 
 export interface IIncomingMessageAlert {
@@ -63,7 +64,70 @@ export class ChatMessageManager {
   private seenPacketMap = new Map<string, number>();
   private bundleStore = new BundleStore();
   private reassembler = new Reassembler();
+  private cloudRelayClient: CloudRelayClient | null = null;
   private relayJitterEnabled = true;
+
+  public setCloudRelayClient(client: CloudRelayClient | null): void {
+    this.cloudRelayClient = client;
+  }
+
+  /**
+   * Synchronizes pending DTN bundles with the Zero-Knowledge Cloud Relay when Internet is available.
+   * Uploads encrypted/SOS bundles and downloads incoming bundles addressed to this node.
+   */
+  public async syncCloudRelay(isOnline: boolean): Promise<{ uploaded: number; downloaded: number }> {
+    if (!isOnline || !this.cloudRelayClient) {
+      return { uploaded: 0, downloaded: 0 };
+    }
+
+    const profile = this.auth.getProfile();
+    const myPubHex = profile.nodeId.slice(0, 4).toUpperCase();
+    let uploaded = 0;
+    let downloaded = 0;
+
+    // 1. Uplink: push pending bundles (encrypted direct chats or SOS beacons)
+    this.bundleStore.pruneExpired();
+    const pending = this.bundleStore.getMissingBundlesForPeer(new Set());
+    for (const bundle of pending) {
+      let recipientShortId = 'FFFF';
+      let isSos = bundle.priority === 0x0f;
+      try {
+        const parsed = PacketSerializer.deserialize(bundle.bundleData);
+        if (parsed.recipientHash && parsed.recipientHash.length >= 2) {
+          recipientShortId = Array.from(parsed.recipientHash.subarray(0, 2))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('')
+            .toUpperCase();
+        }
+        isSos = parsed.header.packetType === TOGPacketType.SOS_BEACON;
+      } catch {}
+
+      const ttlSeconds = Math.max(60, Math.round((bundle.expiresAt - Date.now()) / 1000));
+      const ok = await this.cloudRelayClient.uploadBundle({
+        bundleId: bundle.id,
+        recipientShortId,
+        targetH3Index: bundle.destinationH3.toString(16),
+        payloadBase64: CloudRelayClient.encodeBytesToBase64(bundle.bundleData),
+        ttlSeconds,
+        isSos,
+        createdAt: bundle.createdAt
+      });
+      if (ok) uploaded++;
+    }
+
+    // 2. Downlink: fetch bundles addressed to this node and feed into standard radio pipeline
+    const incoming = await this.cloudRelayClient.fetchPendingBundles(myPubHex);
+    for (const env of incoming) {
+      try {
+        const wireBytes = CloudRelayClient.decodeBase64ToBytes(env.payloadBase64);
+        this.handleIncomingRadioPacket(wireBytes, -40);
+        await this.cloudRelayClient.acknowledgeBundle(env.bundleId);
+        downloaded++;
+      } catch {}
+    }
+
+    return { uploaded, downloaded };
+  }
   private peerPublicKeys = new Map<string, Uint8Array>();
 
   private static readonly DIRECT_STORAGE_KEY = 'outgrid_chat_direct_v2';
