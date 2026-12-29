@@ -43,13 +43,19 @@ describe('Phase 11: Android 12-16 Compliance & Security Hardening', () => {
     expect(content).toContain('STATE_OFF');
   });
 
-  it('MainActivity.kt should restrict WebView debugging to BuildConfig.DEBUG', () => {
+  it('MainActivity.kt should restrict WebView debugging to BuildConfig.DEBUG and Gradle should enable buildConfig', () => {
     const content = fs.readFileSync(
       path.resolve('android/app/src/main/java/io/outgrid/mesh/MainActivity.kt'),
       'utf-8'
     );
     expect(content).toContain('WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)');
     expect(content).not.toContain('WebView.setWebContentsDebuggingEnabled(true)');
+
+    const gradleContent = fs.readFileSync(
+      path.resolve('android/app/build.gradle'),
+      'utf-8'
+    );
+    expect(gradleContent).toContain('buildConfig true');
   });
 
   it('AndroidManifest.xml should disable cloud backup and declare RECORD_AUDIO', () => {
