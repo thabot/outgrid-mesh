@@ -24,6 +24,8 @@
   } from '../core/state/PeerDiscoveryStore';
   import { unreadChatCountStore, chatMessageManager, incomingMessageAlertStore } from '../core/state/ChatMessageStore';
   import { CloudRelayClient } from '../core/network/CloudRelayClient';
+  import { WebRtcSignalingClient } from '../core/network/WebRtcSignalingClient';
+  import { WebRtcP2pManager } from '../core/network/WebRtcP2pManager';
   import { AuthManager } from '../core/auth/AuthManager';
   import { OneTapSosEngine, SosStatusCategory } from '../core/state/OneTapSosEngine';
   import { NativeBridgeDispatcher } from '../core/native/NativeBridgeDispatcher';
@@ -371,6 +373,16 @@
   let isInternetOnline = typeof navigator !== 'undefined' ? navigator.onLine : false;
   let incomingMsgTimeout: any = null;
   let cloudRelayInterval: any = null;
+  let signalingInterval: any = null;
+  let webRtcSignaling: WebRtcSignalingClient | null = null;
+  let webRtcP2p: WebRtcP2pManager | null = null;
+
+  function syncOnlinePresenceAndSignals() {
+    if (!isInternetOnline || !webRtcSignaling || !webRtcP2p || !myProfile?.nodeId) return;
+    const shortId = myProfile.nodeId.slice(0, 4).toUpperCase();
+    webRtcSignaling.sendPresence(shortId).catch(() => {});
+    webRtcP2p.pollAndHandleSignals().catch(() => {});
+  }
 
   function updateOnlineState() {
     const nativeVal = NativeBridgeDispatcher.getInstance().isInternetConnected();
@@ -380,6 +392,7 @@
       isInternetOnline = navigator.onLine;
     }
     if (isInternetOnline) {
+      syncOnlinePresenceAndSignals();
       chatMessageManager.syncCloudRelay(true).catch(() => {});
     }
   }
@@ -395,13 +408,26 @@
     i18n.init();
     myProfile = auth.getProfile();
     const numericNodeId = auth.getNumericShortNodeId();
+    const myShortId = myProfile.nodeId.slice(0, 4).toUpperCase();
 
     chatMessageManager.setCloudRelayClient(new CloudRelayClient());
+    webRtcSignaling = new WebRtcSignalingClient();
+    webRtcP2p = new WebRtcP2pManager({
+      localNodeId: myShortId,
+      signaling: webRtcSignaling
+    });
+    chatMessageManager.setWebRtcP2pManager(webRtcP2p);
+
     updateOnlineState();
     if (typeof window !== 'undefined') {
       window.addEventListener('online', updateOnlineState);
       window.addEventListener('offline', updateOnlineState);
     }
+    signalingInterval = setInterval(() => {
+      if (isInternetOnline) {
+        syncOnlinePresenceAndSignals();
+      }
+    }, 15000);
     cloudRelayInterval = setInterval(() => {
       if (isInternetOnline) {
         chatMessageManager.syncCloudRelay(true).catch(() => {});
@@ -422,6 +448,12 @@
   onDestroy(() => {
     if (incomingMsgTimeout) clearTimeout(incomingMsgTimeout);
     if (cloudRelayInterval) clearInterval(cloudRelayInterval);
+    if (signalingInterval) clearInterval(signalingInterval);
+    if (webRtcP2p) {
+      webRtcP2p.closeAll();
+      chatMessageManager.setWebRtcP2pManager(null);
+      webRtcP2p = null;
+    }
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', updateOnlineState);
       window.removeEventListener('offline', updateOnlineState);

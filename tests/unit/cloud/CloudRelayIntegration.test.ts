@@ -72,7 +72,7 @@ describe('Hybrid Zero-Knowledge Cloud Relay Integration (Hardened)', () => {
     chat.setCloudRelayClient(relay);
 
     const result = await chat.syncCloudRelay(false);
-    expect(result).toEqual({ uploaded: 0, downloaded: 0 });
+    expect(result).toEqual({ uploaded: 0, downloaded: 0, sentP2p: 0 });
     expect(getCallCount()).toBe(0);
   });
 

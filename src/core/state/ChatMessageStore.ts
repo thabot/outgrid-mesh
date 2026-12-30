@@ -16,6 +16,7 @@ import { BundleStore } from '../dtn/BundleStore';
 import { HopGovernance } from '../dtn/HopGovernance';
 import { Fragmenter, Reassembler, MAX_FRAGMENT_CHUNK_SIZE } from '../protocol/Fragmenter';
 import { CloudRelayClient } from '../network/CloudRelayClient';
+import type { WebRtcP2pManager } from '../network/WebRtcP2pManager';
 import { peerDiscoveryManager } from './PeerDiscoveryStore';
 
 export interface IIncomingMessageAlert {
@@ -65,27 +66,43 @@ export class ChatMessageManager {
   private bundleStore = new BundleStore();
   private reassembler = new Reassembler();
   private cloudRelayClient: CloudRelayClient | null = null;
+  private webRtcP2pManager: WebRtcP2pManager | null = null;
+  private unsubscribeP2p: (() => void) | null = null;
   private relayJitterEnabled = true;
 
   public setCloudRelayClient(client: CloudRelayClient | null): void {
     this.cloudRelayClient = client;
   }
 
+  public setWebRtcP2pManager(manager: WebRtcP2pManager | null): void {
+    if (this.unsubscribeP2p) {
+      this.unsubscribeP2p();
+      this.unsubscribeP2p = null;
+    }
+    this.webRtcP2pManager = manager;
+    if (manager) {
+      this.unsubscribeP2p = manager.subscribe((_peerNodeId, payload) => {
+        this.handleIncomingRadioPacket(payload, -30);
+      });
+    }
+  }
+
   /**
-   * Synchronizes pending DTN bundles with the Zero-Knowledge Cloud Relay when Internet is available.
-   * Uploads encrypted/SOS bundles and downloads incoming bundles addressed to this node.
+   * Synchronizes pending DTN bundles using Online WebRTC P2P first when both peers are online.
+   * Falls back to the Zero-Knowledge Cloud Relay (KV) only when the peer is offline or P2P fails.
    */
-  public async syncCloudRelay(isOnline: boolean): Promise<{ uploaded: number; downloaded: number }> {
-    if (!isOnline || !this.cloudRelayClient) {
-      return { uploaded: 0, downloaded: 0 };
+  public async syncCloudRelay(isOnline: boolean): Promise<{ uploaded: number; downloaded: number; sentP2p: number }> {
+    if (!isOnline || (!this.cloudRelayClient && !this.webRtcP2pManager)) {
+      return { uploaded: 0, downloaded: 0, sentP2p: 0 };
     }
 
     const profile = this.auth.getProfile();
     const myPubHex = profile.nodeId.slice(0, 4).toUpperCase();
     let uploaded = 0;
     let downloaded = 0;
+    let sentP2p = 0;
 
-    // 1. Uplink: push ONLY E2EE-encrypted direct chats or critical SOS beacons (never plaintext chats)
+    // 1. Uplink: prefer direct WebRTC P2P when recipient is online; otherwise push E2EE/SOS to KV Relay
     this.bundleStore.pruneExpired();
     const pending = this.bundleStore.getMissingBundlesForPeer(new Set());
     for (const bundle of pending) {
@@ -105,9 +122,21 @@ export class ChatMessageManager {
       } catch {}
 
       if (!isEncrypted && !isSos) {
-        continue; // Security policy: never upload unencrypted direct chat to public Cloud Relay
+        continue; // Security policy: never send unencrypted direct chat over cloud/signaling
       }
 
+      // 1a. Try direct P2P DataChannel first (zero KV write when both peers are online)
+      if (this.webRtcP2pManager && recipientShortId !== 'FFFF') {
+        const deliveredP2p = await this.webRtcP2pManager.sendToPeer(recipientShortId, bundle.bundleData);
+        if (deliveredP2p) {
+          sentP2p++;
+          this.bundleStore.deleteBundle(bundle.id);
+          continue;
+        }
+      }
+
+      // 1b. Offline or ICE/NAT failure -> fallback to Cloudflare Worker KV Relay
+      if (!this.cloudRelayClient) continue;
       const ttlSeconds = Math.max(60, Math.round((bundle.expiresAt - Date.now()) / 1000));
       const ok = await this.cloudRelayClient.uploadBundle({
         bundleId: bundle.id,
@@ -121,18 +150,20 @@ export class ChatMessageManager {
       if (ok) uploaded++;
     }
 
-    // 2. Downlink: fetch bundles addressed to this node and feed into standard radio pipeline
-    const incoming = await this.cloudRelayClient.fetchPendingBundles(myPubHex);
-    for (const env of incoming) {
-      try {
-        const wireBytes = CloudRelayClient.decodeBase64ToBytes(env.payloadBase64);
-        this.handleIncomingRadioPacket(wireBytes, -40);
-        await this.cloudRelayClient.acknowledgeBundle(env.bundleId, myPubHex);
-        downloaded++;
-      } catch {}
+    // 2. Downlink: fetch offline-buffered bundles addressed to this node from KV Relay
+    if (this.cloudRelayClient) {
+      const incoming = await this.cloudRelayClient.fetchPendingBundles(myPubHex);
+      for (const env of incoming) {
+        try {
+          const wireBytes = CloudRelayClient.decodeBase64ToBytes(env.payloadBase64);
+          this.handleIncomingRadioPacket(wireBytes, -40);
+          await this.cloudRelayClient.acknowledgeBundle(env.bundleId, myPubHex);
+          downloaded++;
+        } catch {}
+      }
     }
 
-    return { uploaded, downloaded };
+    return { uploaded, downloaded, sentP2p };
   }
   private peerPublicKeys = new Map<string, Uint8Array>();
 
